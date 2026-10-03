@@ -81,12 +81,22 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
 	int pathlen = PATH_MAX;
 	FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
 
-	if (vn_getpath(vp, path, &pathlen) == 0) {
-		// Binary is copied into a tmp location, thus partial match
-		if (UNLIKELY(strstr(path, ramrodPath) != NULL)) {
-			searchAndPatch(data, PAGE_SIZE, path, kCryptexFind, kCryptexReplace, "Cryptex Disk Image");
-		}
+	// Binary is copied into a tmp location, thus partial match
+	if (vn_getpath(vp, path, &pathlen) != 0 || LIKELY(strstr(path, ramrodPath) == NULL))
+		return;
+
+	// searchAndPatch rewrites the page in place, so a page that is validated a second time
+	// still holds the replacement and no longer matches its code signature. If validation
+	// marked the page tainted and the replacement is in it, restore the original string and
+	// validate again, so the page is checked against the bytes it was signed with.
+	if (UNLIKELY(tainted_p != nullptr && *tainted_p != 0) &&
+		KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, kCryptexReplace, sizeof(kCryptexReplace), kCryptexFind, sizeof(kCryptexFind))) {
+		SYSLOG(MODULE_SHORT, "page 0x%llx of %s was rejected with the patch in it; validating it unpatched", page_offset, path);
+		*tainted_p = 0;
+		FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
 	}
+
+	searchAndPatch(data, PAGE_SIZE, path, kCryptexFind, kCryptexReplace, "Cryptex Disk Image");
 }
 
 #pragma mark - Patches on start/stop
